@@ -1395,25 +1395,6 @@ def _as_float64_scalar(value):
     return value
 
 
-def _float64_metal_dist(metal_dist):
-    """Return a DeltaConstant ZDist whose metallicity is float64.
-
-    A ``ZDist.DeltaConstant`` built from a float32 metallicity would make
-    Synthesizer's quad SFZH path fail its precision checks. Returns a shallow
-    copy (the user's object is not modified) or the input unchanged.
-    """
-    if (
-        isinstance(metal_dist, ZDist.Common)
-        and getattr(metal_dist, "name", None) == "DeltaConstant"
-        and isinstance(getattr(metal_dist, "metallicity_", None), np.floating)
-        and metal_dist.metallicity_.dtype != np.float64
-    ):
-        metal_dist = copy.copy(metal_dist)
-        metal_dist.metallicity_ = float(metal_dist.metallicity_)
-        metal_dist.log10metallicity_ = float(metal_dist.log10metallicity_)
-    return metal_dist
-
-
 def create_galaxy(
     sfh: Type[SFH.Common],
     redshift: float,
@@ -1462,8 +1443,6 @@ def create_galaxy(
         elif key.startswith("gas_"):
             new_key = key.replace("gas_", "")
             gas_kwargs[new_key] = galaxy_kwargs.pop(key)
-
-    metal_dist = _float64_metal_dist(metal_dist)
 
     # Synthesizer >= 1.3.2 bins the SFH with closed-form/vectorised CDFs
     # (synthesizer#1251), so this is ~0.2-1 ms per galaxy.
