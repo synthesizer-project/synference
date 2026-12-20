@@ -36,7 +36,6 @@ try:
     from synthesizer.pipeline import Pipeline
 
     from .fast_igm import TabulatedIGM
-    from .fast_sfzh import make_parametric_stars
 
     synthesizer_available = True
 except ImportError as e:
@@ -1421,7 +1420,6 @@ def create_galaxy(
     metal_dist: Type[ZDist.Common],
     grid: Grid,
     log_stellar_masses: Union[float, list] = 9,
-    fast_sfzh: bool = True,
     **galaxy_kwargs,
 ) -> Type[Galaxy]:
     """Create a new galaxy with the specified parameters.
@@ -1439,13 +1437,6 @@ def create_galaxy(
     log_stellar_masses : float or list of float
         log10 initial stellar mass in Msun. A list creates a particle galaxy
         by sampling the SFZH.
-    fast_sfzh : bool
-        If True (default) the SFZH is computed with the vectorised
-        :func:`synference.fast_sfzh.make_parametric_stars` (~1 ms instead of
-        10-100 ms; agrees with Synthesizer's quad integration to <=1e-3
-        relative per bin, usually ~1e-8). It falls back to Synthesizer's own
-        path for unsupported SFH/ZDist classes. Set False to use
-        ``synthesizer.parametric.Stars`` directly (the original behaviour).
     galaxy_kwargs : dict
         Emitter parameters set on the Stars object; keys prefixed ``bh_`` /
         ``gas_`` create a parametric BlackHole / Gas component.
@@ -1474,24 +1465,16 @@ def create_galaxy(
 
     metal_dist = _float64_metal_dist(metal_dist)
 
-    if fast_sfzh:
-        param_stars = make_parametric_stars(
-            sfh,
-            metal_dist,
-            np.asarray(grid.log10ages),
-            grid.metallicities,
-            initial_mass=single_mass,
-            **galaxy_kwargs,  # most parameters want to be on the emitter
-        )
-    else:
-        param_stars = Stars(
-            log10ages=grid.log10ages,
-            metallicities=grid.metallicities,
-            sf_hist=sfh,
-            metal_dist=metal_dist,
-            initial_mass=single_mass,
-            **galaxy_kwargs,  # most parameters want to be on the emitter
-        )
+    # Synthesizer >= 1.3.2 bins the SFH with closed-form/vectorised CDFs
+    # (synthesizer#1251), so this is ~0.2-1 ms per galaxy.
+    param_stars = Stars(
+        log10ages=grid.log10ages,
+        metallicities=grid.metallicities,
+        sf_hist=sfh,
+        metal_dist=metal_dist,
+        initial_mass=single_mass,
+        **galaxy_kwargs,  # most parameters want to be on the emitter
+    )
 
     # Define the number of stellar particles
     n = len(log_stellar_masses) if isinstance(log_stellar_masses, list) else 1
@@ -1580,7 +1563,7 @@ def _galaxy_save_params(galaxy_data, fixed_params, alt_parametrizations):
     return save_params
 
 
-def _build_matched_galaxy(galaxy_data, fixed_params, grid, save_params=None, fast_sfzh=True):
+def _build_matched_galaxy(galaxy_data, fixed_params, grid, save_params=None):
     """Build one galaxy from its lightweight description."""
     params = fixed_params.copy()
     params.update(galaxy_data["varying_params"])
@@ -1590,7 +1573,6 @@ def _build_matched_galaxy(galaxy_data, fixed_params, grid, save_params=None, fas
         metal_dist=galaxy_data["metal_dist"],
         log_stellar_masses=galaxy_data["log_stellar_mass"],
         grid=grid,
-        fast_sfzh=fast_sfzh,
         **params,
     )
     gal.all_params = save_params
@@ -1609,13 +1591,12 @@ class _GalaxyRecipe:
     Slicing returns a new recipe for the sub-range.
     """
 
-    def __init__(self, galaxy_data, save_params, fixed_params, fast_sfzh=True):
+    def __init__(self, galaxy_data, save_params, fixed_params):
         """Store the galaxy descriptions (see class docstring)."""
         assert len(galaxy_data) == len(save_params)
         self.galaxy_data = galaxy_data
         self.save_params = save_params
         self.fixed_params = fixed_params
-        self.fast_sfzh = fast_sfzh
 
     def __len__(self):
         """Number of galaxies described."""
@@ -1625,9 +1606,7 @@ class _GalaxyRecipe:
         """Return a sub-recipe for a slice."""
         if not isinstance(item, slice):
             raise TypeError("_GalaxyRecipe only supports slicing; use build().")
-        return _GalaxyRecipe(
-            self.galaxy_data[item], self.save_params[item], self.fixed_params, self.fast_sfzh
-        )
+        return _GalaxyRecipe(self.galaxy_data[item], self.save_params[item], self.fixed_params)
 
     @property
     def redshifts(self):
@@ -1637,7 +1616,7 @@ class _GalaxyRecipe:
     def build(self, grid) -> List[Type[Galaxy]]:
         """Build all described galaxies."""
         return [
-            _build_matched_galaxy(d, self.fixed_params, grid, p, fast_sfzh=self.fast_sfzh)
+            _build_matched_galaxy(d, self.fixed_params, grid, p)
             for d, p in zip(self.galaxy_data, self.save_params)
         ]
 
@@ -1649,7 +1628,7 @@ def _init_worker(grid, alt_parametrizations, fixed_params):
     _thread_local.fixed_params = fixed_params
 
 
-def _process_galaxy_batch(galaxy_indices_and_data, fast_sfzh=True):
+def _process_galaxy_batch(galaxy_indices_and_data):
     """Build a batch of matched galaxies (kept for backwards compatibility)."""
     grid = _thread_local.grid
     alt_parametrizations = _thread_local.alt_parametrizations
@@ -1658,9 +1637,7 @@ def _process_galaxy_batch(galaxy_indices_and_data, fast_sfzh=True):
     galaxies = []
     for galaxy_idx, galaxy_data in galaxy_indices_and_data:
         save_params = _galaxy_save_params(galaxy_data, base_params, alt_parametrizations)
-        gal = _build_matched_galaxy(
-            galaxy_data, base_params, grid, save_params, fast_sfzh=fast_sfzh
-        )
+        gal = _build_matched_galaxy(galaxy_data, base_params, grid, save_params)
         galaxies.append((galaxy_idx, gal))
 
     return galaxies
@@ -2035,7 +2012,6 @@ class GalaxyBasis:
         redshift_dependent_sfh: bool = False,
         params_to_ignore: List[str] = None,
         build_library: bool = False,
-        fast_sfzh: bool = True,
         tabulate_igm: Union[bool, str] = "auto",
     ) -> None:
         """Initialize the GalaxyBasis object with SFHs, redshifts, and other parameters.
@@ -2081,12 +2057,6 @@ class GalaxyBasis:
             If False, assume all dimensions of parameters are the same size and
             build the library from the parameters. I.e don't generate combinations of
             parameters, just use the parameters as they are.
-        fast_sfzh : bool, optional
-            If True (default), build the parametric SFZH of each galaxy with the
-            vectorised :mod:`synference.fast_sfzh` (10-100x faster than
-            Synthesizer's per-bin ``scipy.quad``; per-bin SFZH agrees to <=1e-3
-            relative, photometry to <~1e-6 mag). Set False to reproduce the
-            original Synthesizer ``Stars`` path exactly.
         tabulate_igm : bool or "auto", optional
             Whether :meth:`process_galaxies` replaces the IGM model by a
             :class:`synference.fast_igm.TabulatedIGM` (pre-computed transmission
@@ -2118,7 +2088,6 @@ class GalaxyBasis:
         self.log_stellar_masses = log_stellar_masses
         self.params_to_ignore = params_to_ignore
         self.build_library = build_library
-        self.fast_sfzh = fast_sfzh
         self.tabulate_igm = tabulate_igm
         self._igm_cache = {}
 
@@ -2308,7 +2277,6 @@ class GalaxyBasis:
                             metal_dist=Z_dist,
                             log_stellar_masses=log_base_masses,
                             grid=self.grid,
-                            fast_sfzh=self.fast_sfzh,
                             **params,
                         )
 
@@ -2710,7 +2678,6 @@ class GalaxyBasis:
         Type[Galaxy]
         Galaxy object created with the specified parameters.
         """
-        galaxy_kwargs.setdefault("fast_sfzh", getattr(self, "fast_sfzh", True))
         return create_galaxy(
             sfh=sfh,
             redshift=redshift,
@@ -2758,12 +2725,7 @@ class GalaxyBasis:
             galaxy_data.append(data)
             save_params.append(_galaxy_save_params(data, fixed_params, self.alt_parametrizations))
 
-        return _GalaxyRecipe(
-            galaxy_data,
-            save_params,
-            fixed_params,
-            fast_sfzh=getattr(self, "fast_sfzh", True),
-        )
+        return _GalaxyRecipe(galaxy_data, save_params, fixed_params)
 
     def create_galaxies_optimized(
         self,
@@ -3484,7 +3446,6 @@ class GalaxyBasis:
                 metal_dist=self.metal_dists[idx],
                 log_stellar_masses=log_stellar_mass,
                 grid=self.grid,
-                fast_sfzh=getattr(self, "fast_sfzh", True),
                 **galaxy_params,
             )
         else:
@@ -5739,7 +5700,6 @@ class GalaxySimulator(object):
         ignore_scatter: bool = False,
         return_type="array",
         device: str = "cpu",
-        fast_sfzh: bool = True,
         igm=Inoue14,
         tabulate_igm: bool = True,
     ) -> None:
@@ -5827,11 +5787,6 @@ class GalaxySimulator(object):
         device : str
             Device to use for tensor calculations. Default is 'cpu'.
             Can be 'cpu' or 'cuda'. Only used if return_type is 'tensor'.
-        fast_sfzh : bool
-            If True (default), build the SFZH with the vectorised
-            :func:`synference.fast_sfzh.make_parametric_stars` (10-100x faster
-            than Synthesizer's quad integration; photometry agrees to <~1e-6
-            mag). False reproduces the original ``Stars`` path.
         igm : IGM class or instance
             IGM model applied to observed-frame outputs. Default Inoue14 (as
             before). None disables IGM attenuation.
@@ -5888,11 +5843,9 @@ class GalaxySimulator(object):
         self.ignore_scatter = ignore_scatter
         self.return_type = return_type
         self.device = device
-        self.fast_sfzh = fast_sfzh
         self.igm = igm
         self.tabulate_igm = tabulate_igm
         self._tabulated_igm = None
-        self._log10ages = np.asarray(self.grid.log10ages)
 
         self.unused_params = []
         self.reported_unused = False
@@ -6521,24 +6474,14 @@ class GalaxySimulator(object):
             for key in found_params:
                 stellar_keys[key] = params[key]
 
-        if getattr(self, "fast_sfzh", True):
-            stars = make_parametric_stars(
-                sfh,
-                zdist,
-                self._log10ages,
-                self.grid.metallicities,
-                initial_mass=mass,
-                **stellar_keys,
-            )
-        else:
-            stars = Stars(
-                log10ages=self.grid.log10ages,
-                metallicities=self.grid.metallicities,
-                sf_hist=sfh,
-                metal_dist=zdist,
-                initial_mass=mass,
-                **stellar_keys,
-            )
+        stars = Stars(
+            log10ages=self.grid.log10ages,
+            metallicities=self.grid.metallicities,
+            sf_hist=sfh,
+            metal_dist=zdist,
+            initial_mass=mass,
+            **stellar_keys,
+        )
 
         galaxy_keys = {}
         if "galaxy" in self.emitter_params:

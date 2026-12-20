@@ -9,8 +9,8 @@ from synthesizer.emission_models.attenuation import Calzetti2000, PowerLaw
 from synthesizer.emission_models.generators.dust.blackbody import Blackbody
 from synthesizer.emission_models.generators.dust.casey12 import Casey12
 from synthesizer.emission_models.generators.dust.greybody import Greybody
-from synthesizer.parametric import SFH, Galaxy, Stars, ZDist
-from unyt import K, Msun, Myr, um
+from synthesizer.parametric import SFH, ZDist
+from unyt import K, Myr, um
 
 from synference import GalaxyBasis, GalaxySimulator, draw_from_hypercube
 from synference.fast_igm import TabulatedIGM
@@ -213,33 +213,12 @@ def test_parallel_loky_and_errors(test_grid, mock_instrument, tmp_path):
 # ---------------------------------------------------------------------------
 # Fast path opt-out
 # ---------------------------------------------------------------------------
-def test_create_galaxy_fast_sfzh_opt_out(test_grid, simple_sfh, simple_zdist):
-    """fast_sfzh=False reproduces Stars(...) exactly; the fast path is close."""
-    ref = Stars(
-        log10ages=test_grid.log10ages,
-        metallicities=test_grid.metallicities,
-        sf_hist=simple_sfh,
-        metal_dist=simple_zdist,
-        initial_mass=1e9 * Msun,
-        tau_v=0.3,
-    )
-    slow = create_galaxy(
-        simple_sfh, 7.0, simple_zdist, test_grid, log_stellar_masses=9, fast_sfzh=False, tau_v=0.3
-    )
-    fast = create_galaxy(
-        simple_sfh, 7.0, simple_zdist, test_grid, log_stellar_masses=9, fast_sfzh=True, tau_v=0.3
-    )
-    assert np.array_equal(slow.stars.sfzh, ref.sfzh)
-    np.testing.assert_allclose(fast.stars.sfzh, ref.sfzh, rtol=0, atol=1e-6 * ref.sfzh.max())
-    assert fast.stars.tau_v == 0.3
-
-
 def test_fast_paths_vs_opt_out(test_grid, mock_instrument, tmp_path):
     """Default fast paths agree with the original paths to < 1e-3 mag."""
     paths = {}
     for label, kwargs in {
-        "slow": dict(fast_sfzh=False, tabulate_igm=False),
-        "fast": dict(fast_sfzh=True, tabulate_igm=True),
+        "slow": dict(tabulate_igm=False),
+        "fast": dict(tabulate_igm=True),
     }.items():
         model = _dust_model(test_grid)
         basis, logm = _make_basis(test_grid, model, mock_instrument, 8, **kwargs)
@@ -290,18 +269,16 @@ def test_s1_float64_hypercube_and_float32_inputs(test_grid, simple_sfh):
     assert all(v.dtype == np.float64 for v in draws.values())
 
     zd = ZDist.DeltaConstant(log10metallicity=np.float32(-2.0))
-    for fast in (True, False):
-        gal = create_galaxy(
-            simple_sfh,
-            6.0,
-            zd,
-            test_grid,
-            log_stellar_masses=np.float32(9.0),
-            fast_sfzh=fast,
-            tau_v=np.float32(0.4),
-        )
-        assert gal.stars.sfzh.dtype == np.float64
-        assert isinstance(gal.stars.tau_v, float)
+    gal = create_galaxy(
+        simple_sfh,
+        6.0,
+        zd,
+        test_grid,
+        log_stellar_masses=np.float32(9.0),
+        tau_v=np.float32(0.4),
+    )
+    assert gal.stars.sfzh.dtype == np.float64
+    assert isinstance(gal.stars.tau_v, float)
     # the user's ZDist is not modified
     assert isinstance(zd.metallicity_, np.float32)
 
@@ -434,8 +411,8 @@ def test_simulator_fast_vs_original(test_grid, mock_instrument):
     """GalaxySimulator fast paths agree with the original ones (< 1e-3 mag)."""
     out = {}
     for label, kw in {
-        "slow": dict(fast_sfzh=False, tabulate_igm=False),
-        "fast": dict(fast_sfzh=True, tabulate_igm=True),
+        "slow": dict(tabulate_igm=False),
+        "fast": dict(tabulate_igm=True),
     }.items():
         model = _dust_model(test_grid)
         sim = GalaxySimulator(
@@ -477,19 +454,3 @@ def test_simulator_fast_vs_original(test_grid, mock_instrument):
         out[label] = np.array(res)
     assert np.all(np.isfinite(out["slow"]))
     np.testing.assert_allclose(out["fast"], out["slow"], rtol=0, atol=1e-3)
-
-
-def test_parametric_galaxy_unchanged_by_fast_stars(test_grid, simple_sfh, simple_zdist):
-    """Spectra from fast-SFZH stars match the original Stars."""
-    model = _dust_model(test_grid)
-    model.save_spectra("total")
-    gals = [
-        create_galaxy(simple_sfh, 5.0, simple_zdist, test_grid, 9, fast_sfzh=f, tau_v=0.5)
-        for f in (False, True)
-    ]
-    for gal in gals:
-        assert isinstance(gal, Galaxy)
-        gal.stars.get_spectra(model)
-    np.testing.assert_allclose(
-        gals[1].stars.spectra["total"].lnu, gals[0].stars.spectra["total"].lnu, rtol=1e-5
-    )
