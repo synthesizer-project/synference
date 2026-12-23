@@ -108,15 +108,25 @@ def _to_angstrom(lam):
     return np.asarray(lam.to_value(angstrom), dtype=np.float64)
 
 
+def _same_params(a, b):
+    """Check two resolved IGM parameter dicts hold the same values."""
+    return a.keys() == b.keys() and all(np.array_equal(a[k], b[k]) for k in a)
+
+
 class TabulatedIGM(IGMBase):
     """Drop-in, tabulated replacement for a Synthesizer IGM model.
 
     Instances are *not* callable (``Sed.get_fnu`` would otherwise call
-    ``igm()``), expose ``get_transmission(redshift, lam_obs)`` with the same
-    semantics as the Synthesizer IGM classes (``lam_obs`` a unyt array or an
-    array in Angstrom; returns a dimensionless ndarray of the same shape),
-    and inherit the Transformer interface from ``IGMBase`` so they can also
-    be used as an ``igm=`` transformer in emission models.
+    ``igm()``), expose ``get_transmission(redshift, lam_obs, emitter=None,
+    *, model=None, emission=None)`` with the same semantics as the
+    Synthesizer IGM classes (``lam_obs`` a unyt array or an array in
+    Angstrom; returns a dimensionless ndarray of the same shape), and inherit
+    the Transformer interface from ``IGMBase`` so they can also be used as an
+    ``igm=`` transformer in emission models.
+
+    The tables hold the base model's own parameters (e.g. ``scale_tau``). If
+    the model, emission or emitter override any of them, the transmission is
+    computed exactly by the base model instead.
 
     Args:
         base (IGMBase class or instance): The exact IGM model to tabulate.
@@ -150,6 +160,8 @@ class TabulatedIGM(IGMBase):
             wavelength array against a stored table.
     """
 
+    _equality_params = ("_base_key", "z_min", "z_max", "dz", "lam_rest_max", "_dtype_str")
+
     def __init__(
         self,
         base=Inoue14,
@@ -178,6 +190,19 @@ class TabulatedIGM(IGMBase):
         IGMBase.__init__(self, f"Tabulated{base.name}")
 
         self.base = base
+
+        # The parameters the tables are built with (anything overriding these
+        # is computed exactly)
+        self._base_params = base._get_igm_params(None)
+
+        # What makes two tabulated IGMs equivalent (Synthesizer compares and
+        # fingerprints IGMs by these, e.g. in the Pipeline). The base model is
+        # described by its type and its own equality parameters.
+        base_keys = getattr(base, "_equality_params", base._required_params)
+        self._base_key = (
+            f"{type(base).__module__}.{type(base).__qualname__}"
+            f"{[getattr(base, key) for key in base_keys]!r}"
+        )
         n_z = int(np.ceil((z_max - z_min) / dz - 1e-9)) + 1
         self.z_min = float(z_min)
         self.dz = float(dz)
@@ -190,6 +215,7 @@ class TabulatedIGM(IGMBase):
         self.cache_dir = cache_dir
         self.pickle_tables = bool(pickle_tables)
         self.dtype = np.dtype(dtype)
+        self._dtype_str = self.dtype.str
         self.rtol = float(rtol)
 
         self._tables = {}  # n -> list[_Table]
@@ -410,12 +436,18 @@ class TabulatedIGM(IGMBase):
     # ------------------------------------------------------------------
     # Transmission
     # ------------------------------------------------------------------
-    def _exact(self, redshift, lam_obs):
+    def _exact(self, redshift, lam_obs, emitter=None, model=None, emission=None):
         self.n_exact_calls += 1
         if not hasattr(lam_obs, "units"):
             lam_obs = np.asarray(lam_obs, dtype=np.float64) * angstrom
         shape = lam_obs.shape
-        out = self.base.get_transmission(redshift, lam_obs.reshape(-1))
+        out = self.base.get_transmission(
+            redshift,
+            lam_obs.reshape(-1),
+            emitter,
+            model=model,
+            emission=emission,
+        )
         return np.asarray(out).reshape(shape)
 
     def _lookup(self, lam_rest):
@@ -445,17 +477,30 @@ class TabulatedIGM(IGMBase):
             self._insert(tab)
             return tab
 
-    def get_transmission(self, redshift, lam_obs):
+    def get_transmission(self, redshift, lam_obs, emitter=None, *, model=None, emission=None):
         """Compute the IGM transmission.
 
         Args:
             redshift (float): Redshift at which to evaluate the IGM.
             lam_obs (unyt_array/array): Observed-frame wavelengths (Angstrom
                 if unitless), any shape.
+            emitter (Galaxy/Stars/BlackHoles, optional): The emitter, which
+                may override the base model's parameters.
+            model (EmissionModel, optional): The emission model, which may
+                override the base model's parameters.
+            emission (Sed/LineCollection, optional): The emission, which may
+                override the base model's parameters.
 
         Returns:
             np.ndarray: The transmission (same shape as ``lam_obs``).
         """
+        # The tables only hold the base model's own parameters, anything
+        # overriding them is computed exactly
+        if emitter is not None or model is not None or emission is not None:
+            params = self.base._get_igm_params(emitter, model, emission)
+            if not _same_params(params, self._base_params):
+                return self._exact(redshift, lam_obs, emitter, model, emission)
+
         z = float(redshift)
         if not (self.z_min <= z <= self.z_max):
             return self._exact(redshift, lam_obs)

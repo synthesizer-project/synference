@@ -194,6 +194,43 @@ def test_out_of_table_fallback(tab_igm):
     assert tab_igm.n_exact_calls == n0 + 1
 
 
+def test_emitter_parameters(tab_igm):
+    """The emitter is accepted, and overriding the base's parameters is exact."""
+
+    class Emitter:
+        pass
+
+    z = 6.0
+    lam_obs = LAM * (1 + z) * Angstrom
+
+    # An emitter that doesn't override anything uses the table
+    n0 = tab_igm.n_table_calls
+    np.testing.assert_array_equal(
+        tab_igm.get_transmission(z, lam_obs, Emitter()), tab_igm.get_transmission(z, lam_obs)
+    )
+    assert tab_igm.n_table_calls == n0 + 2
+
+    # One that overrides scale_tau is computed exactly with its value
+    emitter = Emitter()
+    emitter.scale_tau = 0.5
+    n0 = tab_igm.n_exact_calls
+    np.testing.assert_array_equal(
+        tab_igm.get_transmission(z, lam_obs, emitter),
+        Inoue14(scale_tau=0.5).get_transmission(z, lam_obs),
+    )
+    assert tab_igm.n_exact_calls == n0 + 1
+
+
+def test_equality():
+    """Tables of the same model and configuration are equivalent IGMs."""
+    tab = TabulatedIGM(Inoue14, dz=0.5)
+    assert tab == TabulatedIGM(Inoue14(), dz=0.5)
+    assert hash(tab) == hash(TabulatedIGM(Inoue14(), dz=0.5))
+    assert tab != TabulatedIGM(Inoue14(scale_tau=0.5), dz=0.5)
+    assert tab != TabulatedIGM(Madau96, dz=0.5)
+    assert tab != TabulatedIGM(Inoue14, dz=0.25)
+
+
 def test_lazy_build_and_arbitrary_arrays():
     """Unseen arrays are exact on first sight and tabulated on the second."""
     tab = TabulatedIGM(Inoue14, z_max=8.0, dz=0.1)
