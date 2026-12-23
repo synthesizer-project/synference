@@ -460,6 +460,7 @@ for sfh_name, sfh_params in sfhs.items():
         n_proc=n_proc,
         verbose=False,
         batch_size=batch_size,
+        save_spectra=True,  # create_spectral_grid is made from the observed spectra
     )
 
     # Create grid - kinda overkill for a single case, but it does work.

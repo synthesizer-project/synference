@@ -17,8 +17,12 @@ from synference import GalaxyBasis, GalaxySimulator, draw_from_hypercube
 from synference.fast_igm import TabulatedIGM
 from synference.library import (
     _dust_curve_param_clashes,
+    _grid_clip_blockers,
+    _grid_clip_slice,
     _line_dependency_labels,
     calculate_line_luminosity,
+    calculate_muv,
+    calculate_sfr,
     create_galaxy,
 )
 from synference.utils import (
@@ -36,9 +40,9 @@ _UNORDERED_SUFFIX = "/Children"
 _RUN_ATTRS = ("date_created", "pipeline_time", "CreationDT", "timestamp", "rng_seed")
 
 
-def _make_inputs(n, seed=0):
+def _make_inputs(n, seed=0, z_range=(0.5, 12.0)):
     rng = np.random.default_rng(seed)
-    z = rng.uniform(0.5, 12.0, n)
+    z = rng.uniform(*z_range, n)
     age = (Planck18.age(z) - Planck18.age(20)).to("Myr").value
     sfhs = [
         SFH.LogNormal(
@@ -52,8 +56,8 @@ def _make_inputs(n, seed=0):
     return z, sfhs, zds, rng.uniform(7, 11, n), rng.uniform(0, 2, n)
 
 
-def _make_basis(grid, model, instrument, n, name="fast", seed=0, **kwargs):
-    z, sfhs, zds, logm, tau_v = _make_inputs(n, seed)
+def _make_basis(grid, model, instrument, n, name="fast", seed=0, z_range=(0.5, 12.0), **kwargs):
+    z, sfhs, zds, logm, tau_v = _make_inputs(n, seed, z_range)
     basis = GalaxyBasis(
         model_name=name,
         redshifts=z,
@@ -250,6 +254,114 @@ def test_resolve_igm(test_grid, mock_instrument):
     assert isinstance(tab, TabulatedIGM) and tab.z_max >= 7.3
     assert basis._resolve_igm(Inoue14, [3.0, 7.3], tabulate_igm=True) is tab  # cached
     assert basis._resolve_igm(Inoue14, [1.0], tabulate_igm=False) is Inoue14
+
+
+# ---------------------------------------------------------------------------
+# Saved spectra and grid clipping
+# ---------------------------------------------------------------------------
+def _datasets(path, part):
+    with h5py.File(path, "r") as f:
+        names = []
+        f.visit(names.append)
+        return {n: f[n][()] for n in names if part in n and isinstance(f[n], h5py.Dataset)}
+
+
+@pytest.mark.parametrize("z_range", [(0.5, 12.0), (0.05, 1.5)], ids=["high-z", "low-z"])
+def test_clipped_grid_matches_full_grid(test_grid, mock_instrument, tmp_path, z_range):
+    """save_spectra=False clips the grid but gives identical photometry and lines.
+
+    At low redshift the filters don't reach Lyman-alpha, which the clipped
+    grid must still contain for its escape fraction to apply to the line.
+    """
+    n_lam = len(test_grid.lam)
+    lines = ["H 1 1215.67A", "H 1 6562.80A"]
+    runs = {}
+    for save_spectra, n_proc in ((True, 1), (False, 1), (False, 2)):
+        model = PacmanEmission(
+            grid=test_grid,
+            tau_v="tau_v",
+            dust_curve=Calzetti2000(),
+            dust_emission=None,
+            fesc=0.1,
+            fesc_ly_alpha=0.3,
+        )
+        basis, logm = _make_basis(test_grid, model, mock_instrument, 60, z_range=z_range)
+        out = tmp_path / f"{save_spectra}_{n_proc}"
+        basis.create_mock_library(
+            "lib",
+            log_stellar_masses=logm,
+            emission_model_key=model.label,
+            out_dir=str(out),
+            n_proc=n_proc,
+            overwrite=True,
+            em_lines_to_save=lines,
+            save_spectra=save_spectra,
+        )
+        # the user's grid and emission model are untouched
+        assert basis.grid is test_grid and basis.emission_model is model
+        assert len(test_grid.lam) == n_lam and len(model.lam) == n_lam
+        with h5py.File(out / "fast.hdf5", "r") as f:
+            n_wav = f["Wavelengths"].shape[0]
+        runs[(save_spectra, n_proc)] = (
+            _datasets(out / "fast.hdf5", "Photometry/Fluxes"),
+            _datasets(out / "fast.hdf5", "/Lines/"),
+            _datasets(out / "fast.hdf5", "SpectralFluxDensities"),
+            _datasets(out / "lib.hdf5", "Grid/Photometry"),
+            n_wav,
+        )
+
+    full = runs[(True, 1)]
+    assert len(full[2]) > 0 and full[4] == n_lam
+    for key in ((False, 1), (False, 2)):
+        phot, line, spectra, lib, n_wav = runs[key]
+        assert len(spectra) == 0 and n_wav < n_lam / 4
+        for got, want in ((phot, full[0]), (line, full[1]), (lib, full[3])):
+            assert got.keys() == want.keys() and len(want) > 0
+            for name in want:
+                assert np.array_equal(got[name], want[name]), (key, name)
+
+
+def test_grid_clip_slice(test_grid, mock_instrument):
+    """The clip covers the filters at all redshifts and any requested lines."""
+    lam = test_grid.lam.to("Angstrom").value
+    filters = mock_instrument.filters.filters.values()
+    blue = min(f.original_lam[f.original_t > 0].min() for f in filters).to("Angstrom").value
+    red = max(f.original_lam[f.original_t > 0].max() for f in filters).to("Angstrom").value
+    lam_slice = _grid_clip_slice(test_grid, mock_instrument, [2.0, 6.0])
+    kept = lam[lam_slice]
+    # From the bluest filter at the highest redshift to the reddest filter
+    assert kept[0] < blue / 7 < kept[10] and kept[-10] < red < kept[-1]
+    with_lines = lam[_grid_clip_slice(test_grid, mock_instrument, [2.0, 6.0], ["H 1 1215.67A"])]
+    assert np.array_equal(with_lines, kept)  # already inside
+    # At low redshift the filters don't reach Lyman-alpha, but a requested line does
+    assert lam[_grid_clip_slice(test_grid, mock_instrument, [0.1, 1.0])][0] > 1215.67
+    low_z = lam[_grid_clip_slice(test_grid, mock_instrument, [0.1, 1.0], ["H 1 1215.67A"])]
+    assert low_z[0] < 1215.67 < low_z[10]
+
+
+def test_grid_clip_blockers(test_grid):
+    """Models and analysis functions that need the whole spectrum keep the full grid."""
+    dust = _dust_model(test_grid)
+    assert any("dust_emission" in r for r in _grid_clip_blockers(dust, test_grid, {}))
+    model = PacmanEmission(grid=test_grid, tau_v="tau_v", dust_curve=Calzetti2000())
+    assert _grid_clip_blockers(model, test_grid, {"sfr": calculate_sfr}) == []
+    reasons = _grid_clip_blockers(model, test_grid, {"mUV": (calculate_muv, Planck18)})
+    assert len(reasons) == 1 and "mUV" in reasons[0]
+
+
+def test_unsaved_spectra_error(test_grid, mock_instrument, tmp_path):
+    """Asking for spectra that were not saved says how to save them."""
+    model = PacmanEmission(grid=test_grid, tau_v="tau_v", dust_curve=Calzetti2000())
+    basis, logm = _make_basis(test_grid, model, mock_instrument, 3)
+    combined = basis.create_mock_library(
+        "lib",
+        log_stellar_masses=logm,
+        emission_model_key=model.label,
+        out_dir=str(tmp_path),
+        n_proc=1,
+    )
+    with pytest.raises(ValueError, match="save_spectra=True"):
+        combined.load_bases(load_spectra=True)
 
 
 def test_default_saved_spectra(test_grid, mock_instrument):

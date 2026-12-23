@@ -1,5 +1,6 @@
 """File containing Synthesizer library generation and galaxy creation utilities."""
 
+import contextlib
 import copy
 import inspect
 import os
@@ -1686,6 +1687,7 @@ def _parallel_worker_run(task):
         igm=state["igm"],
         em_lines_to_save=state["em_lines_to_save"],
         extra_analysis_functions=state["extra_analysis_functions"],
+        save_spectra=state["save_spectra"],
     )
     # NOTE: Pipeline.run pops galaxies from the list it was given
     n = len(galaxies)
@@ -1725,6 +1727,7 @@ class _PipelinePool:
         em_lines_to_save=None,
         extra_analysis_functions=None,
         start_method=None,
+        save_spectra=False,
     ):
         """Start the worker processes (see class docstring)."""
         import multiprocessing as mp
@@ -1747,6 +1750,7 @@ class _PipelinePool:
             "igm": igm,
             "em_lines_to_save": em_lines_to_save,
             "extra_analysis_functions": extra_analysis_functions or {},
+            "save_spectra": save_spectra,
         }
 
         if start_method == "loky":
@@ -1957,6 +1961,175 @@ def _dust_curve_param_clashes(emission_model, param_names) -> Dict[str, List[str
                     continue
                 clashes.setdefault(type(curve).__name__, []).append(name)
     return clashes
+
+
+# Supplementary functions that only use the star formation history, so they
+# don't stop process_galaxies from clipping the grid's wavelength range.
+_SPECTRA_FREE_FUNCTIONS = (
+    calculate_sfr,
+    calculate_mass_weighted_age,
+    calculate_sfh_quantile,
+    calculate_surviving_mass,
+    calculate_burstiness,
+)
+
+
+def _filter_support(filt) -> Optional[Tuple[float, float]]:
+    """Observed wavelengths (Angstrom) a filter's photometry depends on.
+
+    Synthesizer interpolates a filter's original transmission curve onto the
+    wavelengths of the spectrum (zero outside the curve) and integrates with
+    the trapezium rule, so photometry depends on the spectrum only between
+    the neighbours of the first and last points of non-zero transmission.
+
+    Returns:
+        (min, max) wavelength, or None if the filter has no transmission.
+    """
+    lam, trans = getattr(filt, "original_lam", None), getattr(filt, "original_t", None)
+    if lam is None or trans is None:
+        lam, trans = filt.lam, filt.t
+    lam = np.asarray(lam.to(Angstrom).value if hasattr(lam, "units") else lam, dtype=float)
+    nonzero = np.flatnonzero(np.asarray(trans) > 0)
+    if len(nonzero) == 0:
+        return None
+    around = np.clip(np.concatenate((nonzero - 1, nonzero + 1)), 0, len(lam) - 1)
+    return float(lam[around].min()), float(lam[around].max())
+
+
+def _instrument_filters(instrument) -> list:
+    """Filters of an Instrument (or of each instrument in a collection)."""
+    instruments = getattr(instrument, "instruments", None)
+    if not isinstance(instruments, dict):
+        instruments = {None: instrument}
+    filters = []
+    for inst in instruments.values():
+        if getattr(inst, "can_do_photometry", False):
+            filters.extend(inst.filters.filters.values())
+    return filters
+
+
+def _line_rest_lams(grid, line_ids) -> np.ndarray:
+    """Rest-frame wavelengths (Angstrom) of the grid's lines among line_ids."""
+    available = getattr(grid, "available_lines", None)
+    if available is None or len(available) == 0:
+        return np.array([])
+    index = {line: i for i, line in enumerate(available)}
+    lams = grid.line_lams.to(Angstrom).value
+    parts = [part.strip() for line_id in line_ids for part in str(line_id).split(",")]
+    return np.array([lams[index[part]] for part in parts if part in index])
+
+
+def _grid_clip_slice(grid, instrument, redshifts, line_ids=None, pad=2) -> Optional[slice]:
+    """Slice of the grid's wavelengths the photometry of these galaxies uses.
+
+    Starts at the bluest rest-frame wavelength any filter of the instrument
+    sees at the highest redshift and ends at the reddest wavelength of the
+    filters themselves: Synthesizer's Pipeline resamples each filter onto
+    the rest-frame wavelengths of the grid and fails if a filter has no
+    transmission there. Requested emission lines are also kept inside it
+    (so wavelength masks, e.g. for the Lyman-alpha escape fraction, act on
+    them as on the full grid), as are ``pad`` extra grid points on each side.
+
+    Returns:
+        slice, or None if the whole grid is needed.
+    """
+    supports = [s for s in map(_filter_support, _instrument_filters(instrument)) if s]
+    redshifts = np.asarray(redshifts, dtype=float)
+    if len(supports) == 0 or len(redshifts) == 0:
+        return None
+    lam_min = min(s[0] for s in supports) / (1 + redshifts.max())
+    lam_max = max(s[1] for s in supports)
+
+    line_lams = _line_rest_lams(grid, line_ids) if line_ids else np.array([])
+    if len(line_lams) > 0:
+        lam_min = min(lam_min, line_lams.min())
+        lam_max = max(lam_max, line_lams.max())
+
+    lam = grid.lam.to(Angstrom).value
+    start = max(int(np.searchsorted(lam, lam_min, side="right")) - 1 - pad, 0)
+    stop = min(int(np.searchsorted(lam, lam_max, side="left")) + 1 + pad, len(lam))
+    if stop - start >= len(lam):
+        return None
+    return slice(start, stop)
+
+
+def _grid_clip_blockers(emission_model, grid, extra_analysis_functions) -> List[str]:
+    """Reasons the grid must keep its full wavelength range (empty if none).
+
+    Clipping the grid leaves the spectra at the kept wavelengths unchanged as
+    long as every model only extracts, combines, attenuates or scales spectra
+    wavelength by wavelength. Dust emission generators integrate the whole
+    spectrum (energy balance), broadening mixes neighbouring wavelengths, and
+    analysis functions may use any rest-frame wavelength (e.g. MUV, beta).
+    """
+    from synthesizer.emission_models.transformers.dust_attenuation import AttenuationLaw
+    from synthesizer.emission_models.transformers.escape_fraction import (
+        CoveringFraction,
+        EscapedFraction,
+        EscapingFraction,
+        ProcessedFraction,
+    )
+    from synthesizer.emission_models.transformers.igm import IGMBase
+
+    per_wavelength = (
+        AttenuationLaw,
+        IGMBase,
+        CoveringFraction,
+        EscapedFraction,
+        EscapingFraction,
+        ProcessedFraction,
+    )
+
+    reasons = []
+    for label, model in emission_model._models.items():
+        if getattr(model, "_is_generating", False):
+            reasons.append(f"'{label}' generates emission from the whole spectrum")
+        elif getattr(model, "_is_transforming", False) and not isinstance(
+            model.transformer, per_wavelength
+        ):
+            reasons.append(f"'{label}' applies {type(model.transformer).__name__}")
+        other = model.grid
+        if other is not None and other is not grid and not np.array_equal(other.lam, grid.lam):
+            reasons.append(f"'{label}' uses a grid with different wavelengths")
+    for name, func in extra_analysis_functions.items():
+        func = func if callable(func) else func[0]
+        if func not in _SPECTRA_FREE_FUNCTIONS:
+            reasons.append(f"the analysis function '{name}' may use the spectra")
+    return reasons
+
+
+def _clip_grid_and_model(grid, emission_model, lam_slice):
+    """Copies of a grid and emission model restricted to grid.lam[lam_slice].
+
+    The emission model is deep-copied with every grid it extracts from
+    replaced by a clipped copy, and its wavelength arrays and masks sliced
+    the same way. The user's grid and emission model are left untouched.
+    """
+    n_lam = len(grid.lam)
+
+    def clip(full):
+        clipped = copy.copy(full)
+        clipped.lam = full.lam[lam_slice].copy()
+        clipped.spectra = {
+            key: np.ascontiguousarray(spec[..., lam_slice]) for key, spec in full.spectra.items()
+        }
+        return clipped
+
+    clipped_grid = clip(grid)
+    memo = {id(grid): clipped_grid}
+    for model in emission_model._models.values():
+        if model.grid is not None and id(model.grid) not in memo:
+            memo[id(model.grid)] = clip(model.grid)
+    clipped_model = copy.deepcopy(emission_model, memo)
+
+    models = {id(m): m for m in (clipped_model, *clipped_model._models.values())}
+    for model in models.values():
+        if model.lam is not None and len(model.lam) == n_lam:
+            model.lam = model.lam[lam_slice]
+        lam_mask = getattr(model, "_lam_mask", None)
+        if lam_mask is not None and len(lam_mask) == n_lam:
+            model._lam_mask = np.ascontiguousarray(lam_mask[lam_slice])
+    return clipped_grid, clipped_model
 
 
 class GalaxyBasis:
@@ -2997,6 +3170,46 @@ class GalaxyBasis:
             )
         return self._igm_cache[key]
 
+    @contextlib.contextmanager
+    def _clipped_grid(self, clip, redshifts, em_lines_to_save=None, extra_analysis_functions=None):
+        """Use copies of the grid and emission model clipped in wavelength.
+
+        Inside the context ``self.grid`` and ``self.emission_model`` are
+        replaced by copies restricted to the wavelengths the photometry of
+        galaxies at these redshifts needs (see :func:`_grid_clip_slice`),
+        unless ``clip`` is False, the whole grid is needed anyway, or clipping
+        could change the results (see :func:`_grid_clip_blockers`). The
+        originals are restored on exit.
+        """
+        lam_slice = None
+        if clip:
+            lam_slice = _grid_clip_slice(self.grid, self.instrument, redshifts, em_lines_to_save)
+        if lam_slice is not None:
+            reasons = _grid_clip_blockers(
+                self.emission_model, self.grid, extra_analysis_functions or {}
+            )
+            if len(reasons) > 0:
+                logger.info(
+                    "Using the full wavelength range of the grid since " + "; ".join(reasons) + "."
+                )
+                lam_slice = None
+        if lam_slice is None:
+            yield
+            return
+
+        full = (self.grid, self.emission_model)
+        self.grid, self.emission_model = _clip_grid_and_model(*full, lam_slice)
+        lam = self.grid.lam.to(Angstrom).value
+        logger.info(
+            f"Clipped the grid to the {len(lam)} of {len(full[0].lam)} wavelengths "
+            f"({lam[0]:.4g}-{lam[-1]:.4g} A) the filters need for galaxies at "
+            f"z={np.min(redshifts):.3g}-{np.max(redshifts):.3g}."
+        )
+        try:
+            yield
+        finally:
+            self.grid, self.emission_model = full
+
     def _setup_pipeline(
         self,
         nthreads=1,
@@ -3005,8 +3218,13 @@ class GalaxyBasis:
         igm=Inoue14,
         em_lines_to_save=None,
         extra_analysis_functions=None,
+        save_spectra=False,
     ) -> Pipeline:
-        """Create a Pipeline with the analysis functions and outputs Synference needs."""
+        """Create a Pipeline with the analysis functions and outputs Synference needs.
+
+        The observed spectra are always computed (the photometry is made from
+        them) but only written to the output file if ``save_spectra``.
+        """
         if extra_analysis_functions is None:
             extra_analysis_functions = {}
 
@@ -3036,8 +3254,7 @@ class GalaxyBasis:
 
             pipeline.add_analysis_func(func, f"supp_{key}", *params)
 
-        # pipeline.get_spectra() # Switch off so they aren't saved
-        pipeline.get_observed_spectra(self.cosmo, igm=igm)
+        pipeline.get_observed_spectra(self.cosmo, igm=igm, write=save_spectra)
 
         if self.instrument.can_do_photometry:
             pipeline.get_photometry_fluxes(self.instrument, igm=igm)
@@ -3058,6 +3275,7 @@ class GalaxyBasis:
         em_lines_to_save=None,
         extra_analysis_functions=None,
         start_method: Optional[str] = None,
+        save_spectra: bool = False,
     ) -> None:
         """Run the pipeline over galaxies with worker processes and write out_path.
 
@@ -3071,6 +3289,7 @@ class GalaxyBasis:
             em_lines_to_save=em_lines_to_save,
             extra_analysis_functions=extra_analysis_functions,
             start_method=start_method,
+            save_spectra=save_spectra,
         ) as pool:
             pool.run(0, len(galaxies), out_path)
 
@@ -3092,6 +3311,7 @@ class GalaxyBasis:
         igm=Inoue14,
         tabulate_igm: Union[bool, str, None] = None,
         start_method: Optional[str] = None,
+        save_spectra: bool = False,
         **extra_analysis_functions,
     ) -> None:
         """Processes galaxies through Synthesizer pipeline.
@@ -3149,6 +3369,17 @@ class GalaxyBasis:
         start_method : str, optional
             Multiprocessing start method for n_proc > 1: None (default: "fork"
             on Linux, else "loky"), "fork", "forkserver", "spawn" or "loky".
+        save_spectra : bool, optional
+            Write the observed spectra to the output file, by default False.
+            They are only needed for spectroscopic libraries (and are always
+            saved if the instrument has no filters). If False, the grid is
+            also clipped to the wavelengths the photometry needs (from the
+            bluest wavelength the filters see at the highest redshift to the
+            reddest filter), which gives the same photometry faster. The full
+            grid is kept if the emission model or analysis functions may use
+            the rest of the spectrum: dust emission, broadening, or analysis
+            functions other than those that only use the star formation
+            history. The user's grid and emission model are not modified.
         extra_analysis_functions : dict, optional
             Additional analysis functions to add to the pipeline.
             Should be a dictionary where keys are function names and values are tuples
@@ -3158,6 +3389,10 @@ class GalaxyBasis:
         self.emission_model.set_per_particle(self.per_particle)
 
         self._configure_saved_spectra(emission_model_keys, spectra_to_save, em_lines_to_save)
+
+        if not save_spectra and not getattr(self.instrument, "can_do_photometry", False):
+            logger.info("The instrument has no filters, so saving the observed spectra.")
+            save_spectra = True
 
         logger.info("Creating pipeline.")
 
@@ -3177,62 +3412,71 @@ class GalaxyBasis:
 
         n_batches = int(np.ceil(n_gal / batch_size))
 
-        # Choose the IGM once for all batches (a tabulated IGM is built once).
         if isinstance(galaxies, _GalaxyRecipe):
             all_redshifts = galaxies.redshifts
         else:
             all_redshifts = [gal.redshift for gal in galaxies]
-        igm = self._resolve_igm(igm, all_redshifts, tabulate_igm)
 
-        galaxies_all = galaxies
-        if n_batches > 1:
-            logger.info(f"Splitting galaxies into {n_batches} batches of size {batch_size}.")
-            galaxies = [galaxies[i * batch_size : (i + 1) * batch_size] for i in range(n_batches)]
-        else:
-            logger.info("Processing all galaxies in a single batch.")
-            galaxies = [galaxies]
+        with self._clipped_grid(
+            not save_spectra, all_redshifts, em_lines_to_save, extra_analysis_functions
+        ):
+            # Choose the IGM once for all batches (a tabulated IGM is built
+            # once, on the wavelengths of the grid actually used).
+            igm = self._resolve_igm(igm, all_redshifts, tabulate_igm)
 
-        # Worker processes (single node, save=True) are started once and
-        # reused for every batch. The pool shares the full (unbatched) galaxy
-        # source, so batches are addressed by global index ranges.
-        pool = None
-        if not multi_node and save and int(n_proc) > 1:
-            max_batch = min(batch_size, n_gal)
-            n_workers = min(int(n_proc), max(1, max_batch // _MIN_GALAXIES_PER_WORKER))
-            if n_workers > 1:
-                pool = _PipelinePool(
-                    self,
-                    galaxies_all,
-                    n_workers,
+            galaxies_all = galaxies
+            if n_batches > 1:
+                logger.info(f"Splitting galaxies into {n_batches} batches of size {batch_size}.")
+                galaxies = [
+                    galaxies[i * batch_size : (i + 1) * batch_size] for i in range(n_batches)
+                ]
+            else:
+                logger.info("Processing all galaxies in a single batch.")
+                galaxies = [galaxies]
+
+            # Worker processes (single node, save=True) are started once and
+            # reused for every batch. The pool shares the full (unbatched) galaxy
+            # source, so batches are addressed by global index ranges.
+            pool = None
+            if not multi_node and save and int(n_proc) > 1:
+                max_batch = min(batch_size, n_gal)
+                n_workers = min(int(n_proc), max(1, max_batch // _MIN_GALAXIES_PER_WORKER))
+                if n_workers > 1:
+                    pool = _PipelinePool(
+                        self,
+                        galaxies_all,
+                        n_workers,
+                        igm=igm,
+                        em_lines_to_save=em_lines_to_save,
+                        extra_analysis_functions=extra_analysis_functions,
+                        start_method=start_method,
+                        save_spectra=save_spectra,
+                    )
+            elif not multi_node and not save and int(n_proc) > 1:
+                logger.warning("Parallel processing requires save=True; running serially.")
+
+            try:
+                self._process_batches(
+                    galaxies,
+                    pool=pool,
+                    batch_size=batch_size,
+                    n_batches=n_batches,
+                    n_gal=n_gal,
+                    out_name=out_name,
+                    out_dir=out_dir,
+                    n_proc=n_proc,
+                    verbose=verbose,
+                    save=save,
+                    overwrite=overwrite,
+                    multi_node=multi_node,
                     igm=igm,
                     em_lines_to_save=em_lines_to_save,
                     extra_analysis_functions=extra_analysis_functions,
-                    start_method=start_method,
+                    save_spectra=save_spectra,
                 )
-        elif not multi_node and not save and int(n_proc) > 1:
-            logger.warning("Parallel processing requires save=True; running serially.")
-
-        try:
-            self._process_batches(
-                galaxies,
-                pool=pool,
-                batch_size=batch_size,
-                n_batches=n_batches,
-                n_gal=n_gal,
-                out_name=out_name,
-                out_dir=out_dir,
-                n_proc=n_proc,
-                verbose=verbose,
-                save=save,
-                overwrite=overwrite,
-                multi_node=multi_node,
-                igm=igm,
-                em_lines_to_save=em_lines_to_save,
-                extra_analysis_functions=extra_analysis_functions,
-            )
-        finally:
-            if pool is not None:
-                pool.shutdown()
+            finally:
+                if pool is not None:
+                    pool.shutdown()
 
     def _process_batches(
         self,
@@ -3251,6 +3495,7 @@ class GalaxyBasis:
         igm,
         em_lines_to_save,
         extra_analysis_functions,
+        save_spectra=False,
     ):
         """Run (and write) each batch of galaxies; see process_galaxies."""
         for batch_i, batch_gals in enumerate(galaxies):
@@ -3314,6 +3559,7 @@ class GalaxyBasis:
                         igm=igm,
                         em_lines_to_save=em_lines_to_save,
                         extra_analysis_functions=extra_analysis_functions,
+                        save_spectra=save_spectra,
                     )
                     logger.info("Added analysis functions to pipeline.")
                     if multi_node:
@@ -3654,13 +3900,15 @@ $\\log_{{10}}(M_\\star/M_\\odot)$: {np.log10(mass):.1f}"""
         multi_node: bool = False,
         spectra_to_save: list = None,
         em_lines_to_save: list = None,
+        save_spectra: bool = False,
         **extra_analysis_functions,
     ):
         """Run pipeline for this base.
 
         Implements functionality of CombinedBasis.process_bases for
         a single base. This is a convenience method to allow the
-        GalaxyBasis to be run seperately.
+        GalaxyBasis to be run seperately. ``save_spectra``: see
+        :meth:`process_galaxies`.
         """
         if log_stellar_masses is None:
             assert self.log_stellar_masses is not None, (
@@ -3721,6 +3969,7 @@ $\\log_{{10}}(M_\\star/M_\\odot)$: {np.log10(mass):.1f}"""
             multi_node=multi_node,
             spectra_to_save=spectra_to_save,
             em_lines_to_save=em_lines_to_save,
+            save_spectra=save_spectra,
             **extra_analysis_functions,
         )
 
@@ -3740,6 +3989,7 @@ $\\log_{{10}}(M_\\star/M_\\odot)$: {np.log10(mass):.1f}"""
         multi_node: bool = False,
         spectra_to_save: Optional[list] = None,
         em_lines_to_save: Optional[list] = None,
+        save_spectra: bool = False,
         **extra_analysis_functions,
     ):
         """Convenience method which calls CombinedBasis.
@@ -3804,6 +4054,11 @@ $\\log_{{10}}(M_\\star/M_\\odot)$: {np.log10(mass):.1f}"""
             by default "photometry".
         spectra_to_save : Optional[list], optional
             List of spectra types to save, by default None. If None, saves only the root spectra.
+        save_spectra : bool, optional
+            Write the observed spectra to the intermediate pipeline file, by
+            default False (always True for cat_type="spectra"). Without them
+            the grid is also clipped to the wavelengths the photometry needs,
+            which is faster; see GalaxyBasis.process_galaxies.
         extra_analysis_functions : dict, optional
             Additional analysis functions to add to the pipeline.
             Each should have the argument name as the key, and the value
@@ -3824,6 +4079,10 @@ $\\log_{{10}}(M_\\star/M_\\odot)$: {np.log10(mass):.1f}"""
         assert not isinstance(log_stellar_masses, unyt_array), (
             "log_stellar_masses must be not be a unyt_array"
         )
+
+        if cat_type == "spectra" and not save_spectra:
+            logger.info("Saving the observed spectra, which a spectroscopic library is made from.")
+            save_spectra = True
 
         combined_basis = CombinedBasis(
             bases=[self],
@@ -3860,6 +4119,7 @@ $\\log_{{10}}(M_\\star/M_\\odot)$: {np.log10(mass):.1f}"""
             galaxies_mask=galaxy_mask,
             spectra_to_save=spectra_to_save,
             em_lines_to_save=em_lines_to_save,
+            save_spectra=save_spectra,
             **extra_analysis_functions,
         )
 
@@ -4010,6 +4270,7 @@ class CombinedBasis:
         galaxies_mask: Optional[np.ndarray] = None,
         spectra_to_save: Optional[list] = None,
         em_lines_to_save: Optional[list] = None,
+        save_spectra: bool = False,
         **extra_analysis_functions,
     ) -> None:
         """Process the bases and save the output to files.
@@ -4026,6 +4287,12 @@ class CombinedBasis:
             If False, skip the files that already exist.
             If a list of bools is provided,
             it should have the same length as the number of bases.
+        save_spectra : bool
+            Write the observed spectra to the pipeline files, by default
+            False. They are needed for create_spectral_grid (or
+            create_full_library(spectral_mode=True)). Without them the grid is
+            also clipped to the wavelengths the photometry needs, which is
+            faster; see GalaxyBasis.process_galaxies.
         extra_analysis_functions : dict
             Extra analysis functions to add to the pipeline.
             The keys should be the names of the functions,
@@ -4104,6 +4371,7 @@ class CombinedBasis:
                 multi_node=multi_node,
                 spectra_to_save=spectra_to_save,
                 em_lines_to_save=em_lines_to_save,
+                save_spectra=save_spectra,
                 **extra_analysis_functions,
             )
 
@@ -4228,7 +4496,10 @@ class CombinedBasis:
                                     f"{self.base_emission_model_keys[i]}"
                                 )
                             else:
-                                raise ValueError("No spectra found in the output file.")
+                                raise ValueError(
+                                    f"No spectra found in {path}. Observed spectra are only "
+                                    "saved when processing with save_spectra=True."
+                                )
 
                         spec = galaxies[spec_path]
                         if isinstance(spec, h5py.Dataset):
