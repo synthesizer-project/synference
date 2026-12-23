@@ -28,6 +28,13 @@ from .library import (
 
 
 
+try:
+    # Fast drop-in replacement for Synthesizer's IGM transmission (used by
+    # default in library generation).
+    from .fast_igm import TabulatedIGM
+except ImportError:  # synthesizer not installed
+    pass
+
 from .noise_models import (
     EmpiricalUncertaintyModel, create_uncertainty_models_from_EPOCHS_cat,
     DepthUncertaintyModel, UncertaintyModel, AsinhEmpiricalUncertaintyModel,
@@ -114,4 +121,5 @@ __all__ = [
     "create_database_universal",
     "download_test_data",
     "test_data_dir",
+    "TabulatedIGM",
 ]

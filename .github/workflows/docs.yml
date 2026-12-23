@@ -40,14 +40,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install wheel
           sudo apt install pandoc
-          pip install "cosmos-synthesizer@git+https://github.com/synthesizer-project/synthesizer.git"
+          pip install "cosmos-synthesizer@git+https://github.com/synthesizer-project/synthesizer.git@parametric-dev"
           # syntillate (score-based diffusion noise model) is a hard dependency but
           # is not yet on PyPI, so install it before resolving synference itself.
           pip install "syntillate@git+https://github.com/synthesizer-project/syntillate.git"
           pip install .[test,docs]
           pip install "dense_basis@git+https://github.com/kartheikiyer/dense_basis.git"
           pip install "ltu_ili@git+https://github.com/maho3/ltu-ili.git"
-          pip install "cosmos-synthesizer@git+https://github.com/synthesizer-project/synthesizer.git#egg=synthesizer"
+          pip install "cosmos-synthesizer@git+https://github.com/synthesizer-project/synthesizer.git@parametric-dev#egg=synthesizer"
           pip install pytest-xdist  # enable parallel pytest execution
       - name: Download test data
         run: |
