@@ -30,7 +30,10 @@ from synference.utils import (
 # Synthesizer serialises the child labels of each emission model from a set,
 # so their order depends on the (per process) string hash seed.
 _UNORDERED_SUFFIX = "/Children"
-_RUN_ATTRS = ("date_created", "pipeline_time", "CreationDT", "timestamp")
+# Run metadata that differs between otherwise identical runs (Synthesizer
+# Pipelines also record the random seed of each run, which only feeds noise
+# the Pipeline adds itself, none here).
+_RUN_ATTRS = ("date_created", "pipeline_time", "CreationDT", "timestamp", "rng_seed")
 
 
 def _make_inputs(n, seed=0):
