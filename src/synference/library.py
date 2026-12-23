@@ -1445,8 +1445,8 @@ def create_galaxy(
             new_key = key.replace("gas_", "")
             gas_kwargs[new_key] = galaxy_kwargs.pop(key)
 
-    # Synthesizer >= 1.3.2 bins the SFH with closed-form/vectorised CDFs
-    # (synthesizer#1251), so this is ~0.2-1 ms per galaxy.
+    # Synthesizer bins the SFH and metallicity distribution onto the grid
+    # itself, quickly enough that no fast path is needed here.
     param_stars = Stars(
         log10ages=grid.log10ages,
         metallicities=grid.metallicities,
@@ -1868,8 +1868,8 @@ def _validate_emission_model_keys(emission_model, keys, what="emission_model_key
     Raises:
         ValueError: with the available labels and the model's root label,
             since e.g. Synthesizer's TotalEmission without dust emission
-            returns a model whose root label is 'attenuated' or 'emergent'
-            rather than the requested 'total'.
+            labels its root 'attenuated' or 'emergent' rather than 'total'
+            unless given an explicit label=.
     """
     import fnmatch
 
@@ -1887,9 +1887,10 @@ def _validate_emission_model_keys(emission_model, keys, what="emission_model_key
             f"{what}='{key}' does not match any model in the emission model "
             f"{type(emission_model).__name__}. Its root label is "
             f"'{emission_model.label}' (use emission_model.label), available labels: "
-            f"{sorted(labels)}. Note that some Synthesizer models ignore label= "
-            "(e.g. TotalEmission without dust emission returns a model labelled "
-            "'attenuated' or 'emergent')."
+            f"{sorted(labels)}. Note that some Synthesizer models don't default "
+            "to the label you might expect (e.g. TotalEmission without dust "
+            "emission is labelled 'attenuated' or 'emergent' unless given "
+            "label=)."
         )
 
 
