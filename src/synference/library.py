@@ -24,6 +24,7 @@ from scipy.stats import qmc
 from . import logger
 
 try:
+    from synthesizer import __version__ as synthesizer_version
     from synthesizer.conversions import lnu_to_fnu
     from synthesizer.emission_models import EmissionModel
     from synthesizer.emission_models.attenuation import Inoue14
@@ -2598,6 +2599,10 @@ class GalaxyBasis:
 
             base.attrs["model_name"] = self.model_name
 
+            # The Synthesizer version the library is made with (photometry
+            # can shift between versions, so a simulator should use the same)
+            base.attrs["synthesizer_version"] = synthesizer_version
+
             if other_info is None:
                 other_info = {}
 
@@ -4850,6 +4855,7 @@ class CombinedBasis:
             f.attrs["Grids"] = [base.grid.grid_name for base in self.bases]
 
             f.attrs["CreationDT"] = datetime.now().strftime("%Y%m%d_%H%M%S")
+            f.attrs["synthesizer_version"] = synthesizer_version
 
             # Add anything else as a dataset
             for key, value in library_dict.items():
@@ -6005,6 +6011,24 @@ class GalaxySimulator(object):
 
             model_group = f["Model"]
 
+            # The library's photometry is only reproduced by the Synthesizer
+            # version it was made with
+            library_version = model_group.attrs.get("synthesizer_version", None)
+            if library_version is None:
+                logger.warning(
+                    f"Library {library_path} doesn't record the Synthesizer "
+                    f"version it was made with (Synthesizer {synthesizer_version} "
+                    "is installed). The simulated photometry may not match "
+                    "the library's."
+                )
+            elif library_version != synthesizer_version:
+                logger.warning(
+                    f"Library {library_path} was made with Synthesizer "
+                    f"{library_version}, but Synthesizer {synthesizer_version} "
+                    "is installed. The simulated photometry may not match the "
+                    "library's."
+                )
+
             # Step 1. Make library
             lam = unyt_array(
                 model_group["Instrument/Filters/Header/Wavelengths"][:], units=Angstrom
@@ -7055,6 +7079,7 @@ class LibraryCreator:
             f.attrs["PhotometryUnits"] = self.observation_units
 
             f.attrs["CreationDT"] = datetime.now().strftime("%Y%m%d_%H%M%S")
+            f.attrs["synthesizer_version"] = synthesizer_version
         logger.info(f"Library saved to {library_path}")
 
 

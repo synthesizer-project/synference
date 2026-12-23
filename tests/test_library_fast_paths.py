@@ -3,6 +3,7 @@
 import h5py
 import numpy as np
 import pytest
+import synthesizer
 from astropy.cosmology import Planck18
 from synthesizer.emission_models import PacmanEmission, TotalEmission
 from synthesizer.emission_models.attenuation import Calzetti2000, PowerLaw
@@ -300,6 +301,10 @@ def test_s2_lines_with_greybody(test_grid, mock_instrument, tmp_path):
     with h5py.File(tmp_path / "fast.hdf5", "r") as f:
         lum = f["Galaxies/Stars/Lines/Luminosity/total"]
         assert lum.shape[0] == 3 and np.all(lum[()] > 0)
+
+    # The library records the Synthesizer version it was made with
+    with h5py.File(tmp_path / "lib.hdf5", "r") as f:
+        assert f.attrs["synthesizer_version"] == synthesizer.__version__
 
 
 def test_s5_line_luminosity_erg_s(test_parametric_galaxy, mock_emission_model):
