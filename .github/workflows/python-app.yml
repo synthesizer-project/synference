@@ -37,7 +37,9 @@ jobs:
         pip install .
         pip install ruff pytest
         pip install "ltu_ili@git+https://github.com/maho3/ltu-ili.git"
-        pip install "cosmos-synthesizer@git+https://github.com/synthesizer-project/synthesizer.git#egg=synthesizer"
+        # Synference needs Synthesizer's parametric overhaul, test against its
+        # dev branch until it is released (then pin the release in pyproject.toml)
+        pip install "cosmos-synthesizer@git+https://github.com/synthesizer-project/synthesizer.git@parametric-dev#egg=synthesizer"
         python -c "from synference.utils import download_test_data; download_test_data()"
 
     - name: Download SVO filter cache
