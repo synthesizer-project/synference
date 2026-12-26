@@ -233,11 +233,8 @@ def transform_spectrum(
     sigma_kernel_wave_sq[sigma_kernel_wave_sq < 0] = 0
     sigma_kernel_wave = np.sqrt(sigma_kernel_wave_sq)
 
-    pixel_scale = np.median(np.diff(theory_wave_z))
-    # Avoid division by zero if pixel_scale is 0
-    sigma_kernel_pixels = np.divide(
-        sigma_kernel_wave, pixel_scale, out=np.zeros_like(sigma_kernel_wave), where=pixel_scale != 0
-    )
+    # Local pixel scale: it varies along the grid unless the grid is linear
+    sigma_kernel_pixels = sigma_kernel_wave / np.gradient(theory_wave_z)
 
     # Step 3: Convolve with variable-width Gaussian kernel
     convolved_flux = convolve_variable_width_gaussian(
